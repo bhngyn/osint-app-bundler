@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OSINT Toolkit</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>OSINT Toolkit</h1>
+      <p class="subtitle">Local launcher for the bundled OSINT apps.</p>
+    </header>
+
+    <main>
+      <section class="apps" id="apps-section">
+        <p class="loading" id="apps-loading">Loading apps…</p>
+      </section>
+
+      <section class="updates">
+        <header>
+          <h2>Updates</h2>
+          <button id="check-updates">Check for updates</button>
+        </header>
+        <ul id="update-list">
+          <li class="empty">Haven't checked yet.</li>
+        </ul>
+      </section>
+
+      <section class="log" hidden id="log-section">
+        <header>
+          <h2 id="log-title">Log</h2>
+          <button id="log-close">Close</button>
+        </header>
+        <pre id="log"></pre>
+      </section>
+    </main>
+
+    <footer>
+      <button id="quit">Quit launcher</button>
+      <span class="version">bundler v0.1.0</span>
+    </footer>
+
+    <template id="app-card-template">
+      <article class="app">
+        <header>
+          <h2 data-role="label"></h2>
+          <span class="port" data-role="port"></span>
+        </header>
+        <p data-role="description"></p>
+        <div class="actions">
+          <button class="primary" data-action="primary">Loading…</button>
+          <button class="secondary" data-action="stop" hidden>Stop</button>
+        </div>
+        <p class="status" data-role="status"></p>
+      </article>
+    </template>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>

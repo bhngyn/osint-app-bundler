@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# bundle-cli — orchestrates the bundled OSINT apps via Docker + the registry.
+#
+# Subcommands operate on any app listed in apps.json; the CLI itself stays
+# generic. Add a new app to apps.json and this script picks it up automatically.
+#
+#   bundle-cli status              -> JSON summary of every app
+#   bundle-cli setup <app>         -> first-time install (docker pull, etc.)
+#   bundle-cli start <app>         -> start (or `docker start`) the app
+#   bundle-cli stop <app>          -> stop the app
+#   bundle-cli update <app>        -> apply the latest available version
+#   bundle-cli check-updates       -> JSON: per-app current vs. latest available
+
+set -euo pipefail
+
+BUNDLER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB_DIR="$BUNDLER_ROOT/bin/lib"
+REGISTRY="$LIB_DIR/registry.py"
+PYTHON="${OSINT_PYTHON:-python3}"
+
+# shellcheck source=lib/semver.sh
+source "$LIB_DIR/semver.sh"
+# shellcheck source=lib/docker-helpers.sh
+source "$LIB_DIR/docker-helpers.sh"
+
+registry() { "$PYTHON" "$REGISTRY" "$@"; }
+
+list_apps() { registry list; }
+app_kind() { registry kind "$1"; }
+
+# --- per-kind handlers -----------------------------------------------------
+
+docker_status() {
+  local app="$1" container image_ref running=false image_present=false
+  container="$(registry docker-container "$app")"
+  image_ref="$(registry docker-image-ref "$app")"
+  if image_present "$image_ref"; then image_present=true; fi
+  if container_running "$container"; then running=true; fi
+  printf '{"name":"%s","kind":"docker","image_ref":"%s","container":"%s","image_present":%s,"running":%s}' \
+    "$app" "$image_ref" "$container" "$image_present" "$running"
+}
+
+static_html_status() {
+  local app="$1" asset
+  asset="$(registry asset-path "$app")"
+  local present=false
+  [[ -f "$asset" ]] && present=true
+  printf '{"name":"%s","kind":"static-html","asset":"%s","image_present":%s,"running":true}' \
+    "$app" "$asset" "$present"
+}
+
+app_status() {
+  local app="$1"
+  case "$(app_kind "$app")" in
+    docker)      docker_status "$app" ;;
+    static-html) static_html_status "$app" ;;
+    *)           printf '{"name":"%s","kind":"unknown"}' "$app" ;;
+  esac
+}
+
+cmd_status() {
+  local first=true
+  echo -n '{"apps":{'
+  while IFS= read -r app; do
+    [[ -z "$app" ]] && continue
+    if $first; then first=false; else echo -n ','; fi
+    printf '"%s":' "$app"
+    app_status "$app"
+  done < <(list_apps)
+  echo '}}'
+}
+
+docker_setup() {
+  local app="$1" image_ref
+  image_ref="$(registry docker-image-ref "$app")"
+  if ! docker_available; then
+    echo "error: docker isn't available. Open Docker Desktop and try again." >&2
+    return 1
+  fi
+  echo "==> pulling $image_ref"
+  docker pull "$image_ref"
+  registry ensure-volume-dirs "$app"
+  echo "==> $app set up."
+}
+
+cmd_setup() {
+  local app="$1"
+  case "$(app_kind "$app")" in
+    docker)      docker_setup "$app" ;;
+    static-html) echo "$app needs no setup (static file already bundled)." ;;
+    *)           echo "don't know how to set up $app" >&2; return 1 ;;
+  esac
+}
+
+docker_start() {
+  local app="$1" container image_ref
+  container="$(registry docker-container "$app")"
+  image_ref="$(registry docker-image-ref "$app")"
+  if ! docker_available; then
+    echo "error: docker isn't available." >&2; return 1
+  fi
+  if ! image_present "$image_ref"; then
+    echo "error: image $image_ref not pulled yet. Run: bundle-cli setup $app" >&2; return 1
+  fi
+  registry ensure-volume-dirs "$app"
+  if container_running "$container"; then
+    echo "$app already running."
+    return 0
+  fi
+  if container_exists "$container"; then
+    # If an existing container references a different image (e.g. after update),
+    # remove it and re-create from the pinned ref.
+    local current_image
+    current_image="$(docker inspect --format '{{.Config.Image}}' "$container" 2>/dev/null || true)"
+    if [[ "$current_image" != "$image_ref" ]]; then
+      docker rm -f "$container" >/dev/null
+    else
+      docker start "$container" >/dev/null
+      echo "$app started."
+      return 0
+    fi
+  fi
+  # Fresh container.
+  local -a args=()
+  while IFS= read -r line; do
+    args+=("$line")
+  done < <(registry docker-args "$app")
+  docker run "${args[@]}" >/dev/null
+  echo "$app started."
+}
+
+cmd_start() {
+  local app="$1"
+  case "$(app_kind "$app")" in
+    docker)      docker_start "$app" ;;
+    static-html) echo "$app is a static file; the launcher opens it directly." ;;
+    *)           echo "don't know how to start $app" >&2; return 1 ;;
+  esac
+}
+
+docker_stop() {
+  local app="$1" container
+  container="$(registry docker-container "$app")"
+  if container_running "$container"; then
+    docker stop "$container" >/dev/null
+    echo "$app stopped."
+  else
+    echo "$app not running."
+  fi
+}
+
+cmd_stop() {
+  local app="$1"
+  case "$(app_kind "$app")" in
+    docker)      docker_stop "$app" ;;
+    static-html) echo "$app has nothing to stop." ;;
+    *)           echo "don't know how to stop $app" >&2; return 1 ;;
+  esac
+}
+
+# --- update plumbing -------------------------------------------------------
+
+# Fetch the latest semver-looking tag from GHCR's anonymous tag list.
+# GHCR requires a Bearer token even for public images; we obtain an anonymous
+# token from ghcr.io itself.
+ghcr_latest_tag() {
+  local repo="$1"  # e.g. bhngyn/capsule
+  local token tags latest
+  token="$(curl -fsSL "https://ghcr.io/token?scope=repository:${repo}:pull" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin)["token"])')"
+  tags="$(curl -fsSL -H "Authorization: Bearer $token" "https://ghcr.io/v2/${repo}/tags/list" | "$PYTHON" -c 'import sys,json; tags=json.load(sys.stdin).get("tags") or []; print("\n".join(tags))')"
+  latest=""
+  while IFS= read -r t; do
+    [[ -z "$t" ]] && continue
+    [[ "$t" == "latest" ]] && continue
+    # only accept v-prefixed semver or bare semver
+    [[ "$t" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-].*)?$ ]] || continue
+    if [[ -z "$latest" ]] || semver_gt "$t" "$latest"; then
+      latest="$t"
+    fi
+  done <<<"$tags"
+  echo "$latest"
+}
+
+# Latest GitHub release tag for a repo.
+github_latest_release() {
+  local repo="$1"
+  curl -fsSL "https://api.github.com/repos/${repo}/releases/latest" \
+    | "$PYTHON" -c 'import sys,json; d=json.load(sys.stdin); print(d.get("tag_name",""))'
+}
+
+latest_for_app() {
+  local app="$1" src type repo
+  src="$(registry update-source "$app")"
+  type="$(echo "$src" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin)["type"])')"
+  repo="$(echo "$src" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin)["repo"])')"
+  case "$type" in
+    ghcr)            ghcr_latest_tag "$repo" ;;
+    github-release)  github_latest_release "$repo" ;;
+    *) echo "" ;;
+  esac
+}
+
+cmd_check_updates() {
+  echo -n '{"apps":{'
+  local first=true
+  while IFS= read -r app; do
+    [[ -z "$app" ]] && continue
+    if $first; then first=false; else echo -n ','; fi
+    local current latest update_available=false
+    current="$(registry manifest-get "$app")"
+    latest="$(latest_for_app "$app" 2>/dev/null || true)"
+    if [[ -n "$latest" && "$current" != "$latest" ]]; then
+      if [[ "$current" == "latest" ]] || semver_gt "$latest" "$current"; then
+        update_available=true
+      fi
+    fi
+    printf '"%s":{"current":"%s","latest":"%s","update_available":%s}' \
+      "$app" "${current:-}" "${latest:-}" "$update_available"
+  done < <(list_apps)
+  echo '}}'
+}
+
+docker_update() {
+  local app="$1" latest container image_base new_ref
+  latest="$(latest_for_app "$app")"
+  if [[ -z "$latest" ]]; then
+    echo "error: could not determine latest version for $app" >&2; return 1
+  fi
+  echo "==> updating $app to $latest"
+  image_base="$("$PYTHON" -c 'import json,sys; d=json.loads(open(sys.argv[1]).read()); print(next(a["docker"]["image"] for a in d["apps"] if a["name"]==sys.argv[2]))' "$BUNDLER_ROOT/apps.json" "$app")"
+  new_ref="$image_base:$latest"
+  docker pull "$new_ref"
+  container="$(registry docker-container "$app")"
+  if container_exists "$container"; then
+    docker rm -f "$container" >/dev/null
+  fi
+  registry manifest-set "$app" "$latest"
+  # Recreate the container at the new version so the next `start` is a no-op restart.
+  cmd_start "$app"
+}
+
+static_html_update() {
+  local app="$1" latest src repo asset_pattern asset_name url tmp dest
+  latest="$(latest_for_app "$app")"
+  if [[ -z "$latest" ]]; then
+    echo "error: could not determine latest version for $app" >&2; return 1
+  fi
+  src="$(registry update-source "$app")"
+  repo="$(echo "$src" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin)["repo"])')"
+  asset_pattern="$(echo "$src" | "$PYTHON" -c 'import sys,json; print(json.load(sys.stdin).get("asset_pattern",""))')"
+  asset_name="$("$PYTHON" -c 'import json,sys; d=json.loads(open(sys.argv[1]).read()); print(next(a["static_html"]["asset"] for a in d["apps"] if a["name"]==sys.argv[2]))' "$BUNDLER_ROOT/apps.json" "$app")"
+  # Resolve the download URL from the GitHub Releases API.
+  url="$(curl -fsSL "https://api.github.com/repos/${repo}/releases/tags/${latest}" \
+    | "$PYTHON" -c "import sys,json,re; d=json.load(sys.stdin); pat=re.compile('${asset_pattern:-.*}'); print(next((a['browser_download_url'] for a in d.get('assets',[]) if pat.search(a['name'])), ''))")"
+  if [[ -z "$url" ]]; then
+    echo "error: no matching asset in release ${latest} of ${repo}" >&2; return 1
+  fi
+  dest="$BUNDLER_ROOT/assets/$asset_name"
+  tmp="${dest}.tmp"
+  echo "==> downloading $url"
+  curl -fsSL "$url" -o "$tmp"
+  mv "$tmp" "$dest"
+  registry manifest-set "$app" "$latest"
+  echo "==> $app updated to $latest"
+}
+
+cmd_update() {
+  local app="$1"
+  case "$(app_kind "$app")" in
+    docker)      docker_update "$app" ;;
+    static-html) static_html_update "$app" ;;
+    *)           echo "don't know how to update $app" >&2; return 1 ;;
+  esac
+}
+
+# --- dispatch --------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+bundle-cli — OSINT Toolkit orchestrator
+
+Commands:
+  status                 JSON summary of every registered app
+  setup <app>            first-time install for one app (docker pull, etc.)
+  start <app>            start the app
+  stop <app>             stop the app
+  check-updates          JSON: current vs. latest available, per app
+  update <app>           pull/download the latest version and rewrite manifest.json
+  list                   list registered app names
+
+Apps are defined in apps.json. Add a new entry there and the same commands
+will work on it without code changes (so long as kind is 'docker' or 'static-html').
+EOF
+}
+
+main() {
+  if [[ $# -eq 0 ]]; then usage; exit 1; fi
+  local cmd="$1"; shift
+  case "$cmd" in
+    status)         cmd_status ;;
+    setup)          cmd_setup "$@" ;;
+    start)          cmd_start "$@" ;;
+    stop)           cmd_stop "$@" ;;
+    check-updates)  cmd_check_updates ;;
+    update)         cmd_update "$@" ;;
+    list)           list_apps ;;
+    -h|--help|help) usage ;;
+    *) echo "unknown subcommand: $cmd" >&2; usage; exit 1 ;;
+  esac
+}
+
+main "$@"

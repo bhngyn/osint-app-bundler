@@ -1,0 +1,8 @@
+{
+  "_comment": "Per-app version pins. Updated by `bundle-cli update <app>`. Missing entries default to 'latest' on first setup.",
+  "pins": {
+    "capsule": "latest",
+    "search-maker": "latest",
+    "overpass-styler": "latest"
+  }
+}

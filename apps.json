@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "_comment": "Registry of bundled apps. To add a new app: append a new entry here, add a starting pin to manifest.json (or omit to default to 'latest'), and the launcher + bundle-cli pick it up automatically. No code changes needed unless you introduce a new 'kind'.",
+  "apps": [
+    {
+      "name": "capsule",
+      "label": "Capsule",
+      "description": "Web evidence capture: WARC, HAR, screenshots, PDF.",
+      "kind": "docker",
+      "open_url": "http://localhost:8080",
+      "docker": {
+        "image": "ghcr.io/bhngyn/capsule",
+        "container_name": "osint-capsule",
+        "ports": ["8080:8080"],
+        "env": {
+          "CAPSULE_DOWNLOADS_DIR": "/downloads",
+          "CAPSULE_CONFIG_DIR": "/config"
+        },
+        "volumes": [
+          { "host": "~/Documents/OSINT-Toolkit/capsule", "container": "/downloads" },
+          { "host": "~/Library/Application Support/OSINT-Toolkit/capsule/config", "container": "/config" }
+        ],
+        "extra_args": []
+      },
+      "update_source": {
+        "type": "ghcr",
+        "repo": "bhngyn/capsule"
+      }
+    },
+    {
+      "name": "search-maker",
+      "label": "Search Maker",
+      "description": "Arabic-aware Boolean query composer. Runs entirely in your browser.",
+      "kind": "static-html",
+      "static_html": {
+        "asset": "search_maker.html"
+      },
+      "update_source": {
+        "type": "github-release",
+        "repo": "bhngyn/search-maker",
+        "asset_pattern": "search_maker.html"
+      }
+    },
+    {
+      "name": "overpass-styler",
+      "label": "Overpass Styler",
+      "description": "KML styling tool for GIS investigators.",
+      "kind": "docker",
+      "open_url": "http://localhost:8000",
+      "docker": {
+        "image": "ghcr.io/bhngyn/overpass-styler",
+        "container_name": "osint-overpass-styler",
+        "ports": ["8000:8000"],
+        "env": {
+          "OVERPASS_STYLER_DATA_DIR": "/data"
+        },
+        "volumes": [
+          { "host": "~/Library/Application Support/OSINT-Toolkit/overpass-styler", "container": "/data" }
+        ],
+        "extra_args": []
+      },
+      "update_source": {
+        "type": "ghcr",
+        "repo": "bhngyn/overpass-styler"
+      }
+    }
+  ]
+}
